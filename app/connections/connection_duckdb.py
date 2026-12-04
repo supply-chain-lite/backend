@@ -4,6 +4,7 @@ import math
 import os
 import re
 import threading
+import time
 from urllib.parse import urlsplit
 
 import duckdb
@@ -26,7 +27,16 @@ def duckdb_extensions():
 
 def create_duckdb_gcs_secret(connection):
     """Use Application Default Credentials for native GCS reads."""
-    connection.execute("CREATE TEMPORARY SECRET IF NOT EXISTS app_gcp (TYPE gcp, PROVIDER credential_chain)")
+    sql = "CREATE TEMPORARY SECRET IF NOT EXISTS app_gcp (TYPE gcp, PROVIDER credential_chain)"
+    max_retries = 5
+    for attempt in range(max_retries + 1):
+        try:
+            connection.execute(sql)
+            return
+        except duckdb.TransactionException as exc:
+            if attempt == max_retries or "write-write conflict" not in str(exc):
+                raise
+            time.sleep(0.01 * (attempt + 1))
 
 
 def _quoted(value):
