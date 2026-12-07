@@ -92,8 +92,10 @@ JSON, Parquet, or XLSX object. Preview keys containing `*`, `?`, or `[` are
 rejected because DuckDB treats those characters as glob syntax.
 
 For model SQL, also add the required bucket or folder prefixes to
-`DUCKDB_ALLOWED_DIRECTORIES`, keeping any existing entries. The backend normalizes
-`gs://` and `gcs://` entries to `gcss://`. Use `gcss://` in model SQL.
+`DUCKDB_ALLOWED_DIRECTORIES`, keeping any existing entries. For each `gs://`,
+`gcs://`, or `gcss://` entry, the backend adds both `gcss://` and `gs://` forms
+of the same prefix. Use `gcss://` in model SQL for reads through the community
+GCS extension.
 
 ```dotenv
 DUCKDB_EXTENSIONS=httpfs,aws,json,excel,gcs
@@ -107,6 +109,15 @@ SELECT * FROM read_parquet('gcss://my-bucket/supply-chain/demand.parquet') LIMIT
 The `gcss://` scheme selects the native GCS filesystem when `httpfs` is also
 loaded. Use read-only bucket IAM for the backend identity to enforce read-only
 access to GCS objects.
+
+For Delta tables on GCS, include `httpfs` and `delta` in `DUCKDB_EXTENSIONS`.
+The backend uses Application Default Credentials to obtain an OAuth token for
+the allowed `gs://` prefixes and refreshes it as model connections open. Pass the
+GCS table directory containing `_delta_log` to `delta_scan`.
+
+```sql
+SELECT * FROM delta_scan('gs://my-bucket/supply-chain/sales/') LIMIT 10;
+```
 
 DuckDB model connections coordinate access per database file within one process.
 Readers can run together; an update waits for readers to close, and new readers wait
