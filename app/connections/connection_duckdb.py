@@ -8,10 +8,18 @@ import time
 from urllib.parse import urlsplit
 
 import duckdb
+import google.auth
+from google.auth.credentials import TokenState
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import Request
 
 from ..logging_config import get_logger
 
 logger = get_logger(__name__)
+
+_GCS_READ_SCOPE = "https://www.googleapis.com/auth/devstorage.read_only"
+_delta_gcs_secret_lock = threading.Lock()
+_delta_gcs_credentials = None
 
 
 def duckdb_extensions():
@@ -27,11 +35,16 @@ def duckdb_extensions():
 
 def create_duckdb_gcs_secret(connection):
     """Use Application Default Credentials for native GCS reads."""
-    sql = "CREATE TEMPORARY SECRET IF NOT EXISTS app_gcp (TYPE gcp, PROVIDER credential_chain)"
+    _execute_secret_sql(
+        connection, "CREATE TEMPORARY SECRET IF NOT EXISTS app_gcp (TYPE gcp, PROVIDER credential_chain)"
+    )
+
+
+def _execute_secret_sql(connection, sql, parameters=()):
     max_retries = 5
     for attempt in range(max_retries + 1):
         try:
-            connection.execute(sql)
+            connection.execute(sql, parameters)
             return
         except duckdb.TransactionException as exc:
             if attempt == max_retries or "write-write conflict" not in str(exc):
@@ -39,22 +52,60 @@ def create_duckdb_gcs_secret(connection):
             time.sleep(0.01 * (attempt + 1))
 
 
+def _create_delta_gcs_secret(connection, allowed_directories):
+    scopes = list(
+        dict.fromkeys(
+            directory.removesuffix("/") + "/" for directory in allowed_directories if directory.startswith("gs://")
+        )
+    )
+    if not scopes:
+        return
+
+    global _delta_gcs_credentials
+    # Credentials are process-wide, while each DuckDB instance owns its secret catalog.
+    # Serialize refresh and replacement so an older token cannot overwrite a fresh one.
+    with _delta_gcs_secret_lock:
+        try:
+            if _delta_gcs_credentials is None:
+                _delta_gcs_credentials, _ = google.auth.default(scopes=[_GCS_READ_SCOPE])
+            if _delta_gcs_credentials.token_state is not TokenState.FRESH:
+                request = Request()
+                with request.session:
+                    _delta_gcs_credentials.refresh(request)
+            token = _delta_gcs_credentials.token
+        except GoogleAuthError:
+            raise RuntimeError(
+                "Could not obtain Google Cloud Application Default Credentials for Delta scans"
+            ) from None
+
+        if not token:
+            raise RuntimeError("Google Cloud Application Default Credentials returned no access token for Delta scans")
+
+        _execute_secret_sql(
+            connection,
+            "CREATE OR REPLACE TEMPORARY SECRET app_delta_gcs (TYPE gcs, BEARER_TOKEN ?, SCOPE ?)",
+            (token, scopes),
+        )
+
+
 def _quoted(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _allowed_directories_sql():
-    """Render the configured remote prefixes as a DuckDB list literal."""
+def _allowed_directories():
+    """Return unique remote prefixes for DuckDB and scoped cloud secrets."""
     raw_value = os.getenv("DUCKDB_ALLOWED_DIRECTORIES", "")
     directories = []
     for part in raw_value.split(","):
         directory = part.strip()
         if not directory:
             continue
-        if directory.startswith(("gs://", "gcs://")):
-            directory = "gcss://" + directory.split("://", 1)[1]
-        directories.append(_quoted(directory))
-    return "[" + ", ".join(directories) + "]"
+        if directory.startswith(("gs://", "gcs://", "gcss://")):
+            prefix = directory.split("://", 1)[1]
+            directories.extend((f"gcss://{prefix}", f"gs://{prefix}"))
+        else:
+            directories.append(directory)
+    return tuple(dict.fromkeys(directories))
 
 
 def _positive_int_env(name, default):
@@ -196,14 +247,18 @@ class duckdb_connection:
             for extension in duckdb_extensions():
                 self.connection.execute(f"LOAD {extension};")
                 self._loaded_extensions.add(extension)
+            allowed_directories = _allowed_directories()
+            allowed_directories_sql = "[" + ", ".join(map(_quoted, allowed_directories)) + "]"
             self._apply_settings(
-                f"SET allowed_directories = {_allowed_directories_sql()};",
+                f"SET allowed_directories = {allowed_directories_sql};",
                 "SET autoinstall_known_extensions = false;",
                 "SET autoload_known_extensions = false;",
             )
             self._create_s3_secret()
             if "gcs" in self._loaded_extensions:
                 create_duckdb_gcs_secret(self.connection)
+            if "delta" in self._loaded_extensions:
+                _create_delta_gcs_secret(self.connection, allowed_directories)
             self._apply_settings("SET enable_external_access = false;")
             # DuckDB's cursor() creates another connection. Use this connection itself
             # for both execution and transactions so they always share one session.
