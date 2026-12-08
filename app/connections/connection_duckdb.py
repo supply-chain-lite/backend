@@ -446,7 +446,7 @@ class this_cursor:
             relation = self._run_with_timeout(lambda: self.conn.sql(statement.query))
             description = [(col[0], str(col[1]), *col[2:]) for col in relation.description]
         else:
-            if statement.type != duckdb.StatementType.EXPLAIN:
+            if statement.type not in (duckdb.StatementType.EXPLAIN, duckdb.StatementType.PRAGMA):
                 self._run_with_timeout(lambda: self.conn.execute("EXPLAIN " + statement.query))
             description = []
         self._pending_description = (query, description)
