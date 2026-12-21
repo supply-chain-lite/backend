@@ -56,6 +56,8 @@ async def run_model_task(params: dict) -> dict:
         task_params: List of task parameter values
     """
 
+    if "task_type" in params:
+        raise ValueError("Reserved parameter name: task_type")
     user_email = _required_param(params, "user_email")
     model_id = _required_param(params, "model_id")
     task_code = int(_required_param(params, "task_code"))
@@ -63,7 +65,7 @@ async def run_model_task(params: dict) -> dict:
 
     def _submit():
         with master_connection() as cursor:
-            task_id, task_name, resolved_model_name, resolved_project_name = submit_model_task(
+            task_id, task_name, resolved_model_name, resolved_project_name, task_type = submit_model_task(
                 cursor,
                 user_email,
                 model_id,
@@ -73,6 +75,7 @@ async def run_model_task(params: dict) -> dict:
         return {
             "status": "submitted",
             "task_id": task_id,
+            "task_type": task_type,
             "task_name": task_name,
             "model_name": resolved_model_name,
             "project_name": resolved_project_name,

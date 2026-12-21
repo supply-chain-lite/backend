@@ -37,11 +37,11 @@ def run_model_task(
     task_param_values = request.task_params
     with master_connection() as cursor:
         check_module_access(cursor, role_name, this_api)
-        task_id, task_name, model_name, project_name = run_methods.run_model_task(
+        task_id, task_name, model_name, project_name, task_type = run_methods.run_model_task(
             cursor, useremail, model_name, project_name, task_code, task_param_values
         )
     return run_schemas.runningTaskInfo(
-        task_id=task_id, task_name=task_name, model_name=model_name, project_name=project_name
+        task_id=task_id, task_type=task_type, task_name=task_name, model_name=model_name, project_name=project_name
     )
 
 
@@ -56,16 +56,16 @@ def get_running_tasks(
     return run_schemas.runningTasksResponse(running_tasks=running_tasks)
 
 
-@router.post("/status", response_model=run_schemas.MessageResponse)
+@router.post("/status", response_model=run_schemas.TaskStatusResponse)
 def get_task_status(
     request: run_schemas.taskStatusRequest,
     user_data: tuple = Depends(_get_user_from_token),
-) -> run_schemas.MessageResponse:
+) -> run_schemas.TaskStatusResponse:
     useremail, _display_name, _role_name = user_data
     task_id = request.task_id
     with master_connection() as cursor:
-        status = run_methods.get_task_status(cursor, task_id, useremail)
-    return run_schemas.MessageResponse(message=status)
+        status, task_type = run_methods.get_task_status(cursor, task_id, useremail)
+    return run_schemas.TaskStatusResponse(message=status, task_type=task_type)
 
 
 @router.post("/details", response_model=run_schemas.taskDetailsResponse)
