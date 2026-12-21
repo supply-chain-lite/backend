@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
 
 
 class TableHeaderRequest(BaseModel):
@@ -147,7 +147,17 @@ class getSummaryStatsRequest(BaseModel):
 
 
 class getSummaryStatsResponse(BaseModel):
-    summary: dict[str, str | float | int | None]
+    summary: dict[str, str | float | int | None] = Field(
+        description="Aggregate values. Integers outside JavaScript's safe integer range are decimal strings."
+    )
+
+    @field_serializer("summary", when_used="json")
+    def serialize_summary(self, summary: dict[str, str | float | int | None]) -> dict[str, str | float | int | None]:
+        max_safe_integer = (1 << 53) - 1
+        return {
+            column: str(value) if isinstance(value, int) and abs(value) > max_safe_integer else value
+            for column, value in summary.items()
+        }
 
 
 class AddRowRequest(BaseModel):
