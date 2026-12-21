@@ -102,10 +102,29 @@ def run_model_task(
 
     template_name = model.template_name
 
+    kwarg_data = {"db": model_path, "template_name": template_name}
+    for param in task_param_values:
+        if param.ParameterName in kwarg_data or param.ParameterName in ("task_name", "task_type"):
+            raise HTTPException(status_code=400, detail=f"Reserved parameter name: {param.ParameterName}")
+        kwarg_data[param.ParameterName] = param.ParameterValue
+
     with connection.sql_connection(model_id, model_path, db_type=db_type, db_access=1) as model_cursor:
         task_name, task_display_name = update_task_param_values(model_cursor, task_code, task_param_values)
         if not task_name:
             raise HTTPException(status_code=404, detail=f"Task: {task_display_name} not found")
+        kwarg_data["task_name"] = task_name
+        registration = cursor.execute(run_queries.get_registered_task_type, (template_name, task_name)).fetchone()
+        if not registration:
+            raise HTTPException(status_code=404, detail=f"Task {task_name} is not registered for {template_name}")
+        configured_type = registration[0]
+        task_type = str(configured_type).strip().lower() if configured_type is not None else ""
+        task_type = task_type or "standard"
+        if task_type not in ("standard", "quick"):
+            raise HTTPException(status_code=400, detail="Invalid registered task type")
+        quick = task_type == "quick"
+        if quick and db_type.upper() != "SQLITE":
+            raise HTTPException(status_code=400, detail="Quick tasks require SQLite")
+
         this_broker_url = model_cursor.execute(run_queries.get_broker_url).fetchone()
         if not this_broker_url:
             this_broker_url = BROKER_URL
@@ -118,32 +137,23 @@ def run_model_task(
         except redis.exceptions.RedisError as e:
             raise HTTPException(status_code=500, detail=f"Could not connect to Redis at {this_broker_url}. Error: {e}")
     cursor.intermediate_commit()
-    row = cursor.execute(run_queries.lock_model_if_unlocked, (model_id,)).fetchone()
-    if not row:
-        raise HTTPException(
-            status_code=400,
-            detail="Model is currently locked by another task. Please wait for it to finish before starting a new one.",
-        )
-    cursor.intermediate_commit()
-
-    try:
-        file_url = _copy_db_and_upload_to_broker(model_path, db_type)
-    except Exception as e:
-        cursor.execute(run_queries.update_model_lock, (0, model_id))
-        cursor.intermediate_commit()
-        raise HTTPException(status_code=500, detail=f"Failed to prepare model for execution: {str(e)}")
-
-    celery_app = Celery("tasks", broker=this_broker_url, backend=this_broker_url)
-    kwarg_data = {"db": file_url, "task_name": task_name, "template_name": template_name}
-
-    reserverd_param_names = kwarg_data.keys()
-    for params in task_param_values:
-        if params.ParameterName in reserverd_param_names:
+    if not quick:
+        row = cursor.execute(run_queries.lock_model_if_unlocked, (model_id,)).fetchone()
+        if not row:
             raise HTTPException(
                 status_code=400,
-                detail=f"Reserved parameter name: {params.ParameterName}. ",
+                detail="Model is currently locked by another task. Please wait for it to finish before starting a new one.",
             )
-        kwarg_data[params.ParameterName] = params.ParameterValue
+        cursor.intermediate_commit()
+
+        try:
+            kwarg_data["db"] = _copy_db_and_upload_to_broker(model_path, db_type)
+        except Exception as e:
+            cursor.execute(run_queries.update_model_lock, (0, model_id))
+            cursor.intermediate_commit()
+            raise HTTPException(status_code=500, detail=f"Failed to prepare model for execution: {str(e)}")
+
+    celery_app = Celery("tasks", broker=this_broker_url, backend=this_broker_url)
 
     # Generate the task UID up front so the ST_TaskRecords row is created and
     # committed *before* the task is enqueued. This guarantees the worker can
@@ -159,17 +169,22 @@ def run_model_task(
         user_email,
         "PENDING",
         this_broker_url,
-        json.dumps(kwarg_data),
+        json.dumps({**kwarg_data, "task_type": task_type}),
+        model_id,  # Recheck active runs atomically since quick submissions skip the model lock.
     )
     try:
         row = cursor.execute(run_queries.insert_task_record, row_tuple).fetchone()
-        if not row:
-            raise RuntimeError("INSERT INTO ST_TaskRecords returned no row")
-        task_id = row[0]
     except Exception as e:
-        cursor.execute(run_queries.update_model_lock, (0, model_id))
-        cursor.intermediate_commit()
+        if not quick:
+            cursor.execute(run_queries.update_model_lock, (0, model_id))
+            cursor.intermediate_commit()
         raise HTTPException(status_code=500, detail=f"Failed to insert task record: {str(e)}")
+    if not row:
+        if not quick:
+            cursor.execute(run_queries.update_model_lock, (0, model_id))
+            cursor.intermediate_commit()
+        raise HTTPException(status_code=400, detail="Another instance of this model is already running.")
+    task_id = row[0]
 
     # Commit the task record (and the model lock) so the worker sees the row
     # before the task is enqueued and can be picked up.
@@ -183,10 +198,11 @@ def run_model_task(
         # Enqueue failed: remove the pending record and release the lock so the
         # model is not left locked with an orphaned PENDING task.
         cursor.execute(run_queries.delete_task_record, (task_id,))
-        cursor.execute(run_queries.update_model_lock, (0, model_id))
+        if not quick:
+            cursor.execute(run_queries.update_model_lock, (0, model_id))
         cursor.intermediate_commit()
         raise HTTPException(status_code=500, detail=f"Failed to enqueue task for execution: {str(e)}")
-    return task_id, task_display_name, model_name, project_name
+    return task_id, task_display_name, model_name, project_name, task_type
 
 
 def update_task_param_values(model_cursor, task_code: int, new_param_values: list):
@@ -194,9 +210,11 @@ def update_task_param_values(model_cursor, task_code: int, new_param_values: lis
     if not task_row:
         raise HTTPException(status_code=404, detail="Task not found")
     task_name, task_display_name, task_params_json = task_row
-    if len(new_param_values) == 0:
-        return task_name, task_display_name
     task_params = json.loads(task_params_json) if task_params_json else []
+    if any(param.get("ParameterName") == "task_type" for param in task_params):
+        raise HTTPException(status_code=400, detail="Reserved parameter name: task_type")
+    if not new_param_values:
+        return task_name, task_display_name
     for this_dict in task_params:
         if this_dict.get("ParameterType", "TEXT") == "FIXED":
             continue  # skip fixed parameters since they can't be updated
@@ -244,7 +262,7 @@ def _copy_db_and_upload_to_broker(model_path: str, db_type: str):
 def get_running_tasks(cursor, user_email: str, background_tasks: BackgroundTasks):
     running_tasks = cursor.execute(run_queries.get_running_tasks, (user_email,)).fetchall()
     task_list = []
-    for task_id, task_name, model_name, project_name, task_uid, task_url, task_status in running_tasks:
+    for task_id, task_name, model_name, project_name, task_uid, task_url, task_status, task_type in running_tasks:
         try:
             current_status = _update_task_status(cursor, task_id, task_uid, task_url, task_status)
         except Exception as e:
@@ -259,6 +277,7 @@ def get_running_tasks(cursor, user_email: str, background_tasks: BackgroundTasks
         task_list.append(
             {
                 "task_id": task_id,
+                "task_type": task_type,
                 "task_name": task_name,
                 "model_name": model_name,
                 "project_name": project_name,
@@ -271,7 +290,7 @@ def get_task_status(cursor, task_id: int, user_email: str):
     status_row = cursor.execute(run_queries.get_task_status, (task_id, user_email)).fetchone()
     if not status_row:
         raise HTTPException(status_code=404, detail="Task not found")
-    return status_row[0]
+    return status_row
 
 
 def update_task_status(cursor):
@@ -379,13 +398,13 @@ def add_error_notification(cursor, task_id: int, task_status: str, error_message
 def update_task_output_and_logs(this_cursor, task_id: int, forced_cancel: bool = False):
     cm = connection.master_connection() if this_cursor is None else nullcontext(this_cursor)
     with cm as cursor:
-        model_id = None
+        task_status, output_model_path, model_id, model_path, db_type, task_type = cursor.execute(
+            run_queries.get_task_file, (task_id,)
+        ).fetchone()
         try:
-            task_status, output_model_path, model_id, model_path, db_type = cursor.execute(
-                run_queries.get_task_file, (task_id,)
-            ).fetchone()
-
             update_task_log(cursor, task_id, forced_cancel=forced_cancel)
+            if task_type == "quick":
+                return
             # s3 is not implemented for task output yet, so we only handle local file output for now
             if os.path.exists(output_model_path) and task_status in ("SUCCESS", "COMPLETED"):
                 try:
@@ -395,12 +414,8 @@ def update_task_output_and_logs(this_cursor, task_id: int, forced_cancel: bool =
                     add_error_notification(
                         cursor, task_id, task_status, f"Failed to update model with task output: {str(e)}"
                     )
-                finally:
-                    cursor.execute(run_queries.update_model_lock, (0, model_id))
-            else:
-                cursor.execute(run_queries.update_model_lock, (0, model_id))
         finally:
-            if model_id:
+            if task_type != "quick" and model_id:
                 cursor.execute(run_queries.update_model_lock, (0, model_id))
                 cursor.intermediate_commit()
 
@@ -421,7 +436,7 @@ def update_task_log(cursor, task_id, forced_cancel=False):
         logs = "No logs found for this task."
     cursor.intermediate_commit()
     if forced_cancel:
-        logs += "\n\nTask was forcibly canceled by user."
+        logs += "\n\nTask was forcibly canceled."
     this_row = cursor.execute(run_queries.update_task_log, (logs, task_id)).fetchone()
     if not this_row:
         cursor.execute(run_queries.insert_task_log, (logs, task_id))
@@ -449,6 +464,7 @@ def get_task_details(cursor, task_id: int, user_email: str, model_name: str, pro
         task_url,
         result,
         kwargs_json,
+        task_type,
     ) = task_details
     current_status = status
     if status in ("RUNNING", "STARTED", "PENDING"):
@@ -469,6 +485,7 @@ def get_task_details(cursor, task_id: int, user_email: str, model_name: str, pro
     return {
         "task_name": task_name,
         "task_display_name": task_display_name,
+        "task_type": task_type,
         "task_code": task_code,
         "submitted_by": submitted_by,
         "start_time": submission_time,
@@ -480,11 +497,13 @@ def get_task_details(cursor, task_id: int, user_email: str, model_name: str, pro
     }
 
 
-def cancel_task(cursor, task_id: int, user_email: str):
+def cancel_task(cursor, task_id: int, user_email: str, *, automatic_timeout: bool = False):
     task_row = cursor.execute(run_queries.get_task_uid_and_status, (task_id, user_email)).fetchone()
     if not task_row:
         raise HTTPException(status_code=404, detail="Task not found")
-    task_uid, task_status, task_url, pid = task_row
+    task_uid, task_status, task_url, pid, task_type = task_row
+    if task_type == "quick" and not automatic_timeout:
+        raise HTTPException(status_code=400, detail="Quick tasks cannot be cancelled manually")
     if task_status not in ("RUNNING", "STARTED", "PENDING"):
         raise HTTPException(
             status_code=400, detail=f"Task is not running and cannot be canceled. Current status: {task_status}"
@@ -513,7 +532,9 @@ def restore_db(cursor, task_id: int, user_email: str, model_name: str, project_n
     task_row = cursor.execute(run_queries.get_task_db_and_details, (task_id,)).fetchone()
     if not task_row:
         raise HTTPException(status_code=404, detail="Task not found")
-    this_model_name, this_project_name, this_model_id, task_status, output_model_path = task_row
+    this_model_name, this_project_name, this_model_id, task_status, output_model_path, task_type = task_row
+    if task_type == "quick":
+        raise HTTPException(status_code=400, detail="Restore is unavailable for quick tasks")
     if task_status != "SUCCESS":
         raise HTTPException(
             status_code=400,
@@ -552,7 +573,9 @@ def get_diff(cursor, task_id: int, user_email: str, model_name: str, project_nam
     task_row = cursor.execute(run_queries.get_task_db_and_details, (task_id,)).fetchone()
     if not task_row:
         raise HTTPException(status_code=404, detail="Task not found")
-    this_model_name, this_project_name, this_model_id, _task_status, task_model_path = task_row
+    this_model_name, this_project_name, this_model_id, _task_status, task_model_path, task_type = task_row
+    if task_type == "quick":
+        raise HTTPException(status_code=400, detail="Diff is unavailable for quick tasks")
 
     model = get_model_details(cursor, model_name, project_name, user_email)
     if not model:

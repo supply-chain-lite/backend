@@ -14,7 +14,7 @@ DEFAULT_MAX_RUN_SECONDS = int(DEFAULT_MAX_RUN_HOURS * 3600)
 def _cancel_long_running(task_id, submitted_by, max_run_seconds):
     try:
         with master_connection() as cursor:
-            cancel_task(cursor, task_id, submitted_by)
+            cancel_task(cursor, task_id, submitted_by, automatic_timeout=True)
             update_log_text = f"Task {task_id} cancelled due to exceeding max run time of {max_run_seconds} seconds."
             cursor.execute(update_task_log, (update_log_text, task_id))
             cursor.intermediate_commit()

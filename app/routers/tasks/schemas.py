@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 
 class TaskBaseModel(BaseModel):
@@ -36,12 +36,28 @@ class runTaskRequest(TaskBaseModel):
     task_code: int
     task_params: list[TaskParamValues]
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_task_type(cls, data):
+        if isinstance(data, dict):
+            params = data.get("task_params")
+            if "task_type" in data or (
+                isinstance(params, list) and any(isinstance(p, dict) and "task_type" in p for p in params)
+            ):
+                raise ValueError("Task type is controlled by the task registry")
+        return data
+
 
 class MessageResponse(BaseModel):
     message: str
 
 
+class TaskStatusResponse(MessageResponse):
+    task_type: str
+
+
 class runningTaskInfo(TaskBaseModel):
+    task_type: str
     task_id: int
     task_name: str
 
@@ -61,6 +77,7 @@ class taskDetailsRequest(TaskBaseModel):
 
 
 class taskDetailsResponse(BaseModel):
+    task_type: str
     task_name: str
     task_display_name: str
     task_code: int

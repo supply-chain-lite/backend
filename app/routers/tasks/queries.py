@@ -16,11 +16,18 @@ get_user_model_run_count = """select count(*)
 
 get_broker_url = "SELECT ParamValue FROM S_ModelParams WHERE ParamName = 'BROKER_URL' COLLATE NOCASE"
 
+get_registered_task_type = """SELECT json_extract(NULLIF(trim(JSONData), ''), '$.task_type')
+                              FROM SC_TaskResolution WHERE TemplateName = ? AND TaskName = ?"""
+
 get_task_name = "SELECT TaskName FROM S_TaskMaster WHERE TaskId = ?"
 
 insert_task_record = """INSERT INTO ST_TaskRecords (ModelId, TaskUID, TaskCode, TaskName, ModelName, ProjectName,
                         SubmittedBy, Status, TaskURL, JSONData)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM ST_TaskRecords WHERE ModelId = ?
+                            AND Status IN ('RUNNING', 'PENDING', 'STARTED')
+                        )
                         RETURNING TaskId"""
 
 update_task_params = "UPDATE S_TaskMaster  SET TaskParameters = ? WHERE TaskId = ?"
@@ -28,7 +35,8 @@ update_task_params = "UPDATE S_TaskMaster  SET TaskParameters = ? WHERE TaskId =
 get_task_params = "SELECT TaskName, TaskDisplayName, TaskParameters FROM S_TaskMaster WHERE TaskId = ?"
 
 get_running_tasks = """select ST_TaskRecords.taskid, ST_TaskRecords.taskname, S_UserModels.modelname,
-                        S_Projects.projectname, ST_TaskRecords.TaskUID, ST_TaskRecords.TaskURL, ST_TaskRecords.Status
+                        S_Projects.projectname, ST_TaskRecords.TaskUID, ST_TaskRecords.TaskURL, ST_TaskRecords.Status,
+                        ifnull(json_extract(ST_TaskRecords.JSONData, '$.task_type'), 'standard') as task_type
                                 from S_UserModels, ST_TaskRecords, S_Projects
                                 WHERE S_UserModels.ModelId = ST_TaskRecords.ModelId
                                 AND   S_UserModels.ProjectId = S_Projects.ProjectId
@@ -36,7 +44,8 @@ get_running_tasks = """select ST_TaskRecords.taskid, ST_TaskRecords.taskname, S_
                                 AND   ST_TaskRecords.Status in ('RUNNING', 'STARTED', 'PENDING') COLLATE NOCASE
                                 AND   S_UserModels.UserEmail = ?"""
 
-get_task_status = """select ST_TaskRecords.Status
+get_task_status = """select ST_TaskRecords.Status,
+                        ifnull(json_extract(ST_TaskRecords.JSONData, '$.task_type'), 'standard') as task_type
                                 from S_UserModels, ST_TaskRecords, S_Projects
                                 WHERE S_UserModels.ModelId = ST_TaskRecords.ModelId
                                 AND   S_UserModels.ProjectId = S_Projects.ProjectId
@@ -70,7 +79,8 @@ get_task_file = """select Status,
                             ifnull(json_extract(ifnull(ST_TaskRecords.JsonData, '{}'), '$.db'), '') as output_model_path,
                             S_Models.ModelId,
                             S_Models.ModelPath,
-                            ifnull(json_extract(ifnull(S_Models.JsonData, '{}'), '$.db_type'), 'SQLITE') as db_type
+                            ifnull(json_extract(ifnull(S_Models.JsonData, '{}'), '$.db_type'), 'SQLITE') as db_type,
+                        ifnull(json_extract(ST_TaskRecords.JSONData, '$.task_type'), 'standard') as task_type
                             from ST_TaskRecords, S_Models
                             WHERE ST_TaskRecords.ModelId = S_Models.ModelId
                             AND   ST_TaskRecords.TaskId = ?;"""
@@ -79,7 +89,8 @@ get_task_file = """select Status,
 get_task_uid = """select TaskUID from ST_TaskRecords WHERE TaskId = ?;"""
 
 
-get_task_uid_and_status = """select TaskUID, Status, TaskURL , json_extract(JSONData, '$.ChildProcessId')
+get_task_uid_and_status = """select TaskUID, Status, TaskURL , json_extract(JSONData, '$.ChildProcessId'),
+                        ifnull(json_extract(ST_TaskRecords.JSONData, '$.task_type'), 'standard') as task_type
                              from ST_TaskRecords
                               WHERE TaskId = ? AND SubmittedBy = ?;"""
 
@@ -110,13 +121,15 @@ lock_model_if_unlocked = """UPDATE S_Models
 get_task_details = """select ST_TaskRecords.TaskName, ST_TaskRecords.TaskCode,
                         ST_TaskRecords.Status, ST_TaskRecords.SubmittedBy,
                         ST_TaskRecords.SubmittedAt, ST_TaskRecords.LastUpdated,
-                        ST_TaskRecords.TaskUID, ST_TaskRecords.TaskURL, ST_TaskRecords.Result, ST_TaskRecords.Kwargs
+                        ST_TaskRecords.TaskUID, ST_TaskRecords.TaskURL, ST_TaskRecords.Result, ST_TaskRecords.Kwargs,
+                        ifnull(json_extract(ST_TaskRecords.JSONData, '$.task_type'), 'standard') as task_type
                         from ST_TaskRecords
                         where ST_TaskRecords.taskid = ?
                         and ST_TaskRecords.modelid = ?"""
 
 get_task_db_and_details = """select ModelName, ProjectName, ModelId, Status,
-                            ifnull(json_extract(ifnull(JsonData, '{}'), '$.db'), '')
+                            ifnull(json_extract(ifnull(JsonData, '{}'), '$.db'), ''),
+                        ifnull(json_extract(ST_TaskRecords.JSONData, '$.task_type'), 'standard') as task_type
                             from ST_TaskRecords
                             WHERE TaskId = ?;"""
 

@@ -225,7 +225,7 @@ def get_distinct_column_values(
     with sql_connection(model_id, model_path, db_type=db_type) as model_cursor:
         _validate_table_and_column_names(model_cursor, table_name, column_names)
         values = model_cursor.execute(query, params).fetchall()
-        return [row[0] for row in values]
+        return [serialize_database_cell(row[0]) for row in values]
 
 
 def get_row_count(
